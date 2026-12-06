@@ -41,7 +41,8 @@ The script was entirely "vibe-coded" using Claude Code and many instructions by 
 | Script                 | Purpose |
 |------------------------|---------|
 | `igram_finder.py`      | Detect mirror aperture and write `.oln` files for a directory of JPEGs |
-| `igram_finder_gui.py`  | Tkinter GUI wrapper — add directories, set options, run the detector, and preview results interactively |
+| `igram_finder_qt.py`   | Qt (PySide6) GUI — add directories, set options, run the detector, and inspect results in a zoomable full-resolution preview |
+| `igram_finder_gui.py`  | Original Tkinter GUI (deprecated) — same controls, fixed-size preview |
 | `igram_eval.py`        | Walk a directory tree, compare detections against hand-placed ground-truth `.oln` files, and report accuracy |
 
 ---
@@ -52,7 +53,8 @@ The script was entirely "vibe-coded" using Claude Code and many instructions by 
 - [OpenCV](https://pypi.org/project/opencv-python/) (`cv2`)
 - [NumPy](https://numpy.org/)
 - [SciPy](https://scipy.org/) (for `scipy.ndimage.uniform_filter`)
-- [Pillow](https://python-pillow.org/) (`PIL` / `ImageTk`) — GUI only
+- [PySide6](https://pypi.org/project/PySide6-Essentials/) (`PySide6-Essentials`) — Qt GUI only
+- [Pillow](https://python-pillow.org/) (`PIL` / `ImageTk`) — Tkinter GUI only
 
 ---
 
@@ -70,8 +72,11 @@ source venv/bin/activate
 venv\Scripts\Activate.ps1
 
 # 3. Install dependencies
-pip install opencv-python numpy scipy pillow
+pip install opencv-python numpy scipy pillow PySide6-Essentials
 ```
+
+On Linux, Qt 6 also needs the system package `libxcb-cursor0` (Debian/Ubuntu:
+`sudo apt install libxcb-cursor0`) to open a window.
 
 To leave the venv when you're done:
 
@@ -119,6 +124,11 @@ pip install pyinstaller
 pyinstaller --onefile --windowed --name igram_finder igram_finder_gui.py
 ```
 
+For the Qt GUI, build `igram_finder_qt.py` instead.  PyInstaller has built-in
+support for PySide6, so the command is otherwise the same.  Expect a larger
+`.exe`, since the Qt libraries are bundled.  (The Qt build has not yet been
+tried on Windows.)
+
 The result is `dist\igram_finder.exe` (~100 MB).  `build\` and the generated
 `igram_finder.spec` are intermediates and can be deleted.
 
@@ -147,15 +157,52 @@ The last release (2026-07-13) was built this way against the pinned versions in
 
 ## GUI
 
-`igram_finder_gui.py` provides a point-and-click interface to the detector.
-Launch it with:
+### Qt GUI (recommended)
 
 ```bash
 ./run_gui.sh
 ```
-`run_gui.sh` expects the virtual environment in `venv/` next to the scripts.
 
-Or manually:
+or manually:
+
+```bash
+source venv/bin/activate
+python igram_finder_qt.py
+```
+
+`run_gui.sh` starts the Qt GUI by default.  To use the old Tkinter GUI instead,
+change `GUI=qt` to `GUI=tk` near the top of the script, or for a single run:
+`IGRAM_GUI=tk ./run_gui.sh`.
+
+The layout matches the Tkinter GUI below: directories, options, Run/Cancel
+with a progress bar, and the log on the left, with the image list and preview
+on the right.  Tick or untick an image (click its box, press Space, or
+double-click it) to include or exclude it from a run.  The arrow keys step
+through the list.
+
+The preview shows the image at full resolution with the outline (green), any
+central hole (yellow) and spot regions (red) drawn on top:
+
+- **Mouse wheel** zooms about the cursor, **drag** pans, **double-click** fits
+  the outline again.  The **Fit outline / Fit image / 1:1** buttons do the same,
+  and the current zoom is shown next to them (100 % = one image pixel per
+  screen pixel).
+- The panes can be resized by dragging the dotted grip bars between them.
+- Above 2× zoom, individual pixels are shown unsmoothed, so you can check
+  exactly where the outline crosses the edge.
+- If you zoom in by hand, that view is kept as you step through the images, so
+  one stretch of edge can be compared across a whole session.
+- The readout at the top right shows the cursor position in image pixels and
+  its distance outside (+) or inside (−) the outline.
+
+It shares the "last directory" setting with the Tkinter GUI.
+
+### Tkinter GUI (deprecated)
+
+`igram_finder_gui.py` is the original point-and-click interface.  It is kept
+for now but will be removed once the Qt GUI has fully replaced it.  Launch it
+with `IGRAM_GUI=tk ./run_gui.sh` (`run_gui.sh` expects the virtual environment
+in `venv/` next to the scripts), or manually:
 
 ```bash
 source venv/bin/activate

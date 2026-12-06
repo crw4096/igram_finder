@@ -5,6 +5,9 @@ igram_finder_gui.py
 Tkinter GUI for igram_finder.py — auto-detect mirror aperture in Bath
 interferogram images and write DFTFringe .oln files.
 
+DEPRECATED: superseded by igram_finder_qt.py (PySide6).  Kept for now; it will
+be removed once the Qt GUI has fully replaced it.
+
 Layout
 ------
 Left panel  : directory list, detection options, Run/Cancel, scrolling log.

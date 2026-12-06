@@ -4,4 +4,5 @@
 numpy==2.2.2
 opencv-python==4.11.0.86
 Pillow==11.2.1
+PySide6-Essentials==6.12.1
 scipy==1.16.0
