@@ -46,9 +46,11 @@ on the optical layout and changes slightly between sessions.
 
 ## Processing overview
 
-All computation runs on a downsampled (scale = 4 by default, so 1500 × 1000 or
-864 × 1296) grayscale copy of the image.  The final circle and any spot polygons
-are scaled back to full-resolution pixels.
+Stages 1–4 run on a downsampled (scale = 4 by default, so 1500 × 1000 or
+864 × 1296) grayscale copy of the image.  Stage 5 and the fine step of Stage 6
+then work on the full-resolution grayscale image, so the final outline is not
+quantised to the 4 px detection grid.  Spot polygons are scaled back to
+full-resolution pixels.
 
 ```
 JPEG  →  grayscale  →  ¼-scale
@@ -64,11 +66,16 @@ JPEG  →  grayscale  →  ¼-scale
          ├── Stage 4: radial gradient refinement
          │              (+ prev-circle fallback if radius jumps > 10 %)
          │
-         ├── Stage 5: bright-spot (internal-reflection) detection
+         ├── Stage 5: full-resolution sub-pixel edge fit
+         │              (circle, or axis-aligned ellipse with --ellipse)
+         │
+         ├── Stage 6: central hole (only with --center-hole)
+         │
+         ├── Stage 7: bright-spot (internal-reflection) detection
          │              (on by default; --no-spots disables)
          │              + prev-frame hysteresis seeding
          │
-         ├── result (cx, cy, radius, fringe_score, regions) → .oln
+         ├── Detection (cx, cy, radius, radius_y, fringe_score, regions, hole) → .oln
          │
          └── optional second pass (--re-look):
                 session consensus → re-anchor outliers (20–80 px window)
@@ -202,10 +209,20 @@ the entire illuminated area.  Stage 3 RANSAC fits this merged contour and return
 **Fix:** Erode `envelope_mask` by `max(3, 5% × r_env_s)` pixels to produce
 `inner_mask`, which excludes the outermost ring.  Call `_fringe_ransac(inner_mask)`
 again.  The eroded mask excludes the high-variance outer ring while still covering
-the full mirror aperture (the mirror is always well inside 90% of the envelope
-radius across all tested datasets).  Accept the retry result only if its radius
+the full mirror aperture.  Accept the retry result only if its radius
 is < 90% of `r_env_s` (i.e., it actually found something smaller than the
 envelope).
+
+**Arbitration (added 2026-10):** the `r_s > 0.90 × r_env_s` test also fires when
+the mirror genuinely fills the illuminated envelope — e.g. a mirror whose
+surround is only a dim halo below the brightness threshold (George's DSC_0023).
+There the retry is the *wrong* answer.  So when the fallback fires, both the
+first-pass circle and the retry are refined by Stage 4, and each is scored by
+its **edge-modulation ratio**: median fringe modulation in the band
+0.85–0.97 r divided by that in 1.03–1.15 r (fringes inside, none outside).  The
+first-pass circle is kept only if its ratio is more than 1.10× the retry's.
+Measured: on every 200mm-f6 ZeroDeg image the wrong first-pass circle scores
+≤ 0.98× the retry; on DSC_0023 the correct first-pass circle scores 1.20×.
 
 **Why not always use the inner mask?**  The erosion shifts the Stage 3 centre
 estimate slightly.  For images that work correctly first time, this shift can
@@ -217,8 +234,9 @@ the envelope, the fix is targeted and does not affect other datasets.
 
 ## Stage 4 — Radial gradient refinement
 
-**Goal:** snap the circle to the true mirror edge with sub-pixel accuracy, and
-correct the radius over-estimate left by Stage 3.
+**Goal:** snap the circle to the true mirror edge, and correct the radius
+over-estimate left by Stage 3.  Because it works at ¼ scale, the result is good
+to a few full-resolution pixels; Stage 5 then refines it to sub-pixel precision.
 
 **Physical basis:** At the mirror boundary, the image transitions from a bright
 fringe pattern (inside) to a smoother, dimmer region (outside).  After Gaussian
@@ -268,15 +286,108 @@ boundary.
 
 ---
 
-## Stage 5 — Bright internal-reflection spot detection
+## Stage 5 — Full-resolution sub-pixel refinement
+
+**Goal:** remove the quantisation of Stage 4 (which works on ¼-scale pixels, so
+its edge positions are multiples of 4 full-resolution pixels) and place the
+outline to sub-pixel precision.
+
+**Method (`refine_subpixel`):**
+
+1. Split the circumference into angular bins about 96 px of arc long, with 12
+   rays per bin.  Sample the full-resolution grayscale image along each ray
+   every 0.5 px across the edge (`cv2.remap`, bilinear).
+2. Average the 12 rays of each bin.  Fringes cross the mirror edge at all sorts
+   of angles; averaging over a short arc averages out the fringe phase and
+   leaves the mean brightness step of the edge.
+3. In each bin, run a **box-step detector** along the radius: mean brightness of
+   the 6 px just inside minus the mean of the 6 px just outside.  The edge is
+   where this peaks, refined to sub-pixel by a parabola through the peak and its
+   two neighbours.  Bins whose step is below 25 % of the median are dropped
+   (dark fringes lying along the edge, clipped image borders).
+4. Fit a circle (Kasa) — or with `--ellipse` an axis-aligned ellipse
+   `x² + B·y² + C·x + D·y + E = 0` — to the edge points, iteratively rejecting
+   points more than 3 robust σ (1.4826 × MAD) from the fit.
+5. Two passes: ±12 px around the Stage 4 circle, then ±6 px around the first
+   result.
+
+**Why a box step, not the steepest gradient:** on mirrors with a weak edge
+(AT8IN: a step of only 3–10 grey levels, with a lit surround outside), a dark
+fringe running parallel to the edge just inside it has a steeper gradient than
+the edge itself.  The steepest-gradient version of this stage made the radius
+*less* repeatable on those sessions (within-session scatter 1.5–2.4 px).  The
+box step measures the sustained brightness difference across the edge, which a
+fringe does not produce, and brought them to 0.1–0.4 px.  The narrower ±12 px
+band (rather than ±24 px) and longer 96 px bins also helped; variants were
+compared on all hand-placed ground truth and on within-session radius scatter.
+
+**Safety:** if the refined outline moves the centre or the mean radius by more
+than 2 % of the radius from Stage 4, it has locked onto some other edge and the
+Stage 4 result is kept.
+
+**Precision.**  The fairest test is repeatability: within a session the mirror
+and camera are fixed, so the radius should not change from frame to frame.  The
+median within-session radius scatter (robust σ over high-fringe frames) dropped
+from 0.56 px (Stage 4 alone) to 0.20 px, with nearly every session below 0.5 px.
+Against hand-placed outlines (310 images) the mean |Δr| dropped from 1.7 to
+1.2 px and Δcenter from 1.6 to 1.3 px; what remains is largely the precision of
+the hand-placed outlines themselves (dragged by eye, on a 0.5 px grid).
+
+**Grayscale, not red:** using the red channel alone (3× the signal of the
+luminance for a red laser) was tried and rejected: the red channel saturates on
+many images and the clipping flattens the edge, making results worse.
+
+**Ellipses:** the `.oln` outline has independent `radius_x` / `radius_y` but no
+rotation, so only an axis-aligned ellipse can be expressed.  On George's sample
+set, bootstrap resampling of the edge points finds significant ellipticity of
+2–6 px (0.2–2 % of the radius) on a handful of images.
+
+---
+
+## Stage 6 — Central hole (`--center-hole`)
+
+**Goal:** for a perforated mirror, find the central hole and write it as the
+`.oln` inside outline so DFTFringe excludes it.
+
+The hole is a fringe-free disc whose brightness can be similar to the mirror's,
+so it is found from **fringe modulation**, not brightness.  The modulation map
+is the local RMS of a high-pass-filtered image (Gaussian high-pass at
+σ = 3 % of r, RMS over σ = 1.5 % of r).
+
+1. **Gate:** median modulation within 9 % of r of the centre must be below 0.5×
+   that of the 0.7–0.9 r annulus.  Measured: holes ≤ 0.21, solid mirrors ≥ 0.83.
+2. **Coarse (¼ scale):** along 360 rays from the mirror centre, between 6 % and
+   65 % of r, take the steepest rise in modulation where the inside is low and
+   the outside is ≥ 1.5× higher.  RANSAC-fit a circle.
+3. **Fine (full resolution):** in each ~64 px angular bin, compare 16 rays with
+   each other at every radius.  Fringes make neighbouring rays differ (high
+   tangential spread); the hole does not.  The edge is where the spread first
+   rises halfway from the hole level to the fringe level, linearly interpolated.
+   Robust circle fit, then repeat with a narrower band.
+
+Spot detection (Stage 7) excludes the hole plus a rim, so glints inside the hole
+are not emitted as regions.
+
+**Accuracy (5 hole images):** hole centre within 0.6–1.7 px of the hand-placed
+outlines.  The detected radius is 1–10 px *smaller* than hand-placed: the
+detector puts the circle on the edge of the fringes, while hand-placed holes sit
+just outside it and also mask the first partial fringe.
+
+If `--center-hole` is given and no hole is found, a warning is printed and the
+inside outline is left empty.
+
+---
+
+## Stage 7 — Bright internal-reflection spot detection
 
 **Goal:** find compact bright glows *inside* the mirror aperture that come from a
 stray internal reflection in the optical system, and emit them as polygon
 `regions` in the `.oln` so DFTFringe ignores those pixels.
 
-Spot detection is **on by default**; `--no-spots` disables it.  It runs after
-Stage 4 (`detect_spots()` is called from the end of `detect_mirror()`) so that it
-can use the refined circle to bound the search.
+Spot detection is **on by default**; `--no-spots` disables it.  It runs last
+(`detect_spots()` is called from the end of `detect_mirror()`), after Stages 5
+and 6, so that it can use the sub-pixel outline to bound the search (with the
+mean radius √(rx·ry) when an ellipse was fitted) and exclude any central hole.
 
 **Physical basis:** an internal reflection lays a smooth bright glow on top of the
 fringes.  Measured against hand-drawn ground-truth regions it is ~50–65
@@ -363,8 +474,9 @@ because it already has an `.oln`, `load_oln_regions()` seeds the chain from that
 file instead.  The first image of a directory has no seed, so a spot sitting
 right at threshold may be missed there and caught on later frames.
 
-**Interaction with `--re-look`:** the second pass re-anchors the mirror circle
-only.  Whatever regions the first pass found are carried through unchanged.
+**Interaction with `--re-look`:** the second pass re-anchors the mirror outline
+only.  Whatever regions (and central hole) the first pass found are carried
+through unchanged.
 
 **Cost:** ~0.05 s/image, thanks to the downsampled background opening.
 
@@ -429,7 +541,8 @@ outliers.
       rotation group); skip — never force a cross-group fit.
 
    d. Otherwise: reload the image, run Stage 4 (`refine_by_radial_gradient`)
-      anchored on the consensus circle.
+      anchored on the consensus circle, then Stage 5 (`refine_subpixel`, with
+      the same 2 % safety limit and `--ellipse` setting as the first pass).
 
    e. Accept the re-look result if `(d_new + Δr_new) < (d_old + Δr_old) × 0.9`
       (reduces combined distance + radius error by ≥ 10 %).  Overwrite the
@@ -464,9 +577,11 @@ physical object, the gradient search anchored on the correct radius converges to
 the true mirror edge even when the variance stage failed.
 
 **Acceptance condition:** Accept the fallback result only if its radius is also
-within 10% of `prev_r_s`.  If the fallback also diverges, emit a WARNING but keep
-the original (possibly wrong) Stage 4 result rather than silently substituting a
-worse one.
+within 10% of `prev_r_s` **and** the circle lies inside the image (to within 10 %
+of its radius).  The second test stops a bad previous detection — e.g. a huge
+circle hanging off the image — from being propagated down the session.  If the
+fallback fails either test, emit a WARNING but keep the original (possibly
+wrong) Stage 4 result rather than silently substituting a worse one.
 
 **Scope:** This fallback requires a `prev_circle` and therefore cannot help the
 first image in a directory.  The outer-ring fallback (above) handles the
@@ -508,13 +623,16 @@ DFTFringe outline files are JSON with the following schema:
 }
 ```
 
-- `outside_outline` — the mirror aperture circle.  `radius_x == radius_y` because
-  DFTFringe models the outline as an ellipse but we always write a circle.
-- `inside_outline` — an inner obstruction mask (secondary mirror, etc.).  We write
-  `cx = cy = −1` (disabled) because the mirrors tested are solid primaries.
+- `outside_outline` — the mirror aperture.  `radius_x == radius_y` (a circle)
+  unless `--ellipse` is used.
+- `inside_outline` — the central hole found by `--center-hole`; otherwise
+  `cx = cy = −1`, radius 0 (disabled).  DFTFringe remembers the last inside
+  outline it was given, so hand-made files often carry a stale one (radius > 0
+  but centred at (0, 0) or off the image); `load_oln_hole` treats an inside
+  outline as a real hole only if it is centred within 0.3 r of the mirror centre.
 - `dft_filter_radius` — controls DFTFringe's Fourier filter, unrelated to the
   aperture circle.  We always write 25.
-- `regions` — a list of polygonal exclusion zones that DFTFringe ignores.  Stage 5
+- `regions` — a list of polygonal exclusion zones that DFTFringe ignores.  Stage 7
   writes one polygon per detected bright internal-reflection spot, each a list of
   `{"x", "y"}` vertices in full-resolution pixels.  The list is empty when no
   spots are found and when `--no-spots` is used.
@@ -531,19 +649,46 @@ not use binary files as ground truth.
 
 ## Performance
 
-Tested on 6000 × 4000 Canon DSLR JPEGs, Intel Core i5, no GPU:
+Measured 2026-12-06 on 6000 × 4000 Canon DSLR JPEGs, Intel Core i5-8600K, no GPU:
 
 - Image load + grayscale conversion: ~0.15 s
-- Stages 1–3 (threshold, variance, RANSAC): ~0.10 s
-- Stage 4 (720-angle gradient search + RANSAC): ~0.15 s
-- Stage 5 (blur, downsampled opening, blob filtering): ~0.05 s
-- **Total: ~0.45 s per image** (~0.4 s with `--no-spots`)
+- Stages 1–3 (threshold, variance, RANSAC): ~0.15 s
+- Stage 4 (720-angle gradient search + RANSAC): ~0.12 s
+- Stage 5 (full-resolution sub-pixel fit): ~0.05 s
+- Stage 6 (central hole, only with `--center-hole`): ~0.05 s
+- Stage 7 (blur, downsampled opening, blob filtering): ~0.05 s
+- **Total: ~0.55 s per image** (~0.5 s with `--no-spots`)
 
-The bottleneck is Stage 4's Python loop over 720 angles.  Vectorising this with
-NumPy would reduce it to ~0.05 s but the current speed is acceptable for batch
-processing of a typical session (30–50 images ≈ 15–25 s total).
+The largest single cost after image loading is Stage 4's Python loop over 720
+angles.  Vectorising it with NumPy would reduce it to a few hundredths of a
+second, but the current speed is acceptable for batch processing of a typical
+session (30–50 images ≈ 15–30 s total).
 
 ---
+
+## Accuracy update (2026-10-23, after Stage 5 sub-pixel refinement)
+
+Evaluated with `igram_eval.py` on **hand-placed** outlines only.  71 `.oln` files
+in the regression tree turned out to have been written by igram_finder itself
+(they matched the old algorithm's output exactly), so they measure drift, not
+accuracy, and are excluded.
+
+| 330 hand-placed images, 9 datasets | before | after |
+|---|---|---|
+| Δcenter mean / p95 | 1.93 / 5.06 px | **1.49 / 2.96 px** |
+| \|Δr\| mean / p95 | 1.89 / 4.50 px | **1.32 / 3.26 px** |
+| within-session radius scatter (median robust σ) | 0.56 px | **0.20 px** |
+
+George's sample set (`igrams/from_george`, 61 images from many different
+mirrors, run with `--no-chain`): 55 images are within a few pixels, mean
+Δcenter 1.7 px and |Δr| 1.4 px.  Six are not handled: four with a large lit,
+textured surround, DSC_0058 (speckle annulus) and a1.jpg (near-zero tilt).  All
+five central holes are found, with centres within 0.6–1.7 px.
+
+One dataset, 2025-05-10-precision, now comes out ~2.5 px smaller in radius than
+its hand-placed outlines, although its frame-to-frame scatter improved from
+0.6–1.5 px to 0.2–0.4 px.  This is a difference in where the edge is defined
+(sustained brightness step vs. the outer extent of the light), not noise.
 
 ## Accuracy (validated 2026-03-27, 358 ground-truth images across 9 datasets)
 
@@ -576,10 +721,26 @@ high-variance fringe-like patterns (occurs in the 200mm-f6 "ZeroDeg" sessions du
 to the reference-beam geometry), Stage 3 can latch onto the envelope.  The
 outer-ring fallback corrects this automatically.
 
-**No ground truth for first image:** Both fallbacks require a previous circle.  If
-the very first image in a session has an unusual appearance (severe fringe
-contrast, partial obstruction), the algorithm has no recovery mechanism.  In
-practice this has not been observed across ~700 tested images.
+**No previous circle for the first image:** The prev-circle fallback (and the
+`--re-look` pass) depend on other frames of the session; only the outer-ring
+fallback can help the first image.  If the very first image in a session has an
+unusual appearance (severe fringe contrast, partial obstruction), there is
+little to recover with.  In practice this has not been observed across ~700
+tested images.
+
+**Mirror inside a large lit, textured field (not handled):** some images show
+the mirror as a small fringed disc inside a much larger illuminated area full of
+speckle, flare streaks or diffraction rings (George's DSC_9645, IMG_1226,
+IMG_1453, x45_DSC_0513).  Local variance is as high in the surround as on the
+mirror, so Stages 2–3 outline the whole lit area.  A structure-tensor coherence
+map (fringes are oriented, speckle is not) does pick out the fringe disc on
+these, but no reliable trigger was found to switch to it: interior coherence of
+good detections overlaps that of the failures.  These are poor captures; the
+remedy is to retake them with less stray light.
+
+**Speckle annulus around the mirror (not handled):** DSC_0058 has a bright,
+fringe-free speckled ring around the mirror.  The detector puts the outline on
+the outside of the ring.
 
 **Spot false positives on low-tilt images:** The σ = 6 blur does not fully erase
 the widely-spaced fringes of a near-zero-tilt frame, so their broad undulations

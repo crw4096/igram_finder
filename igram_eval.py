@@ -16,6 +16,7 @@ Status codes per image:
 Usage:
     python igram_eval.py [root_dir] [--overexp-thresh T] [--scale N]
                          [--threshold N] [--verbose] [--summary-only]
+                         [--no-chain]
 
 Defaults:
     root_dir         igrams/
@@ -37,7 +38,7 @@ import numpy as np
 
 # Reuse detection and I/O from igram_finder
 sys.path.insert(0, str(Path(__file__).parent))
-from igram_finder import detect_mirror, load_oln_circle, LOW_FRINGE_SCORE
+from igram_finder import detect_mirror, load_oln_circle, load_oln_hole, LOW_FRINGE_SCORE
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +77,8 @@ class ImageResult:
     d_radius: Optional[float] = None
     sat_frac: Optional[float] = None   # saturation fraction (if checked)
     fringe_score: Optional[float] = None
+    d_hole_center: Optional[float] = None  # set when ground truth has a hole
+    d_hole_radius: Optional[float] = None
 
 
 @dataclass
@@ -141,6 +144,7 @@ def eval_directory(
     threshold: int,
     overexp_thresh: float,
     verbose: bool,
+    chain: bool = True,
 ) -> DirStats:
     stats = DirStats(directory=directory)
 
@@ -179,6 +183,7 @@ def eval_directory(
             continue
 
         gt = load_oln_circle(oln_path)
+        gt_hole = load_oln_hole(oln_path)
 
         # --- Overexposure check ---
         sat = overexposure_fraction(img_path, scale=scale)
@@ -190,6 +195,7 @@ def eval_directory(
             scale=scale,
             threshold=threshold,
             prev_circle=prev_circle,
+            center_hole=gt_hole is not None,
         )
 
         if detected is None:
@@ -205,9 +211,17 @@ def eval_directory(
                 print(f"    {img_path.name}  FAIL{overexp_tag}")
             continue
 
-        cx, cy, r, fringe_score = detected
+        cx, cy, r, fringe_score = detected.cx, detected.cy, detected.radius, detected.fringe_score
         d_center = float(np.hypot(cx - gt[0], cy - gt[1])) if gt else None
         d_radius = float(abs(r - gt[2])) if gt else None
+        d_hole_c = d_hole_r = None
+        if gt_hole is not None:
+            if detected.hole is None:
+                d_hole_c = d_hole_r = float("inf")
+            else:
+                hx, hy, hr = detected.hole
+                d_hole_c = float(np.hypot(hx - gt_hole[0], hy - gt_hole[1]))
+                d_hole_r = float(hr - gt_hole[2])
         status = "OVEREXP" if is_overexp else "OK"
 
         res = ImageResult(
@@ -219,9 +233,12 @@ def eval_directory(
             d_radius=d_radius,
             sat_frac=sat if is_overexp else None,
             fringe_score=fringe_score,
+            d_hole_center=d_hole_c,
+            d_hole_radius=d_hole_r,
         )
         stats.results.append(res)
-        prev_circle = (cx, cy, r)
+        if chain:
+            prev_circle = (cx, cy, r)
 
         if verbose:
             overexp_tag = f"  [sat={sat:.1%}]" if is_overexp else ""
@@ -231,11 +248,17 @@ def eval_directory(
                 f"  Δcenter={d_center:.1f}px  Δr={d_radius:.1f}px"
                 if d_center is not None else ""
             )
+            hole_str = ""
+            if d_hole_c is not None:
+                hole_str = (
+                    "  hole NOT FOUND" if d_hole_c == float("inf")
+                    else f"  hole Δcenter={d_hole_c:.1f}px Δr={d_hole_r:+.1f}px"
+                )
             print(
                 f"    {img_path.name}  {status:<7}"
                 f"  cx={cx:.1f} cy={cy:.1f} r={r:.1f}"
                 f"  fringe={fringe_score:.2f}"
-                f"{gt_str}{d_str}{overexp_tag}{low_fringe_tag}"
+                f"{gt_str}{d_str}{hole_str}{overexp_tag}{low_fringe_tag}"
             )
 
     return stats
@@ -255,6 +278,7 @@ def walk_and_eval(
     overexp_thresh: float,
     verbose: bool,
     summary_only: bool,
+    chain: bool = True,
 ) -> list[DirStats]:
     """Walk root (following symlinks), evaluate every leaf directory."""
     all_stats: list[DirStats] = []
@@ -281,7 +305,7 @@ def walk_and_eval(
         if not summary_only:
             print(f"=== {label} ===")
 
-        ds = eval_directory(d, scale, threshold, overexp_thresh, verbose and not summary_only)
+        ds = eval_directory(d, scale, threshold, overexp_thresh, verbose and not summary_only, chain)
         all_stats.append(ds)
 
         if not summary_only:
@@ -400,6 +424,17 @@ def print_summary(all_stats: list[DirStats], root: Path) -> None:
             print(f"    {r.path.name}  Δr={r.d_radius:.1f}px  Δcenter={r.d_center:.1f}px"
                   f"  ({r.path.parent.name})")
 
+    # Central holes
+    hole_results = [r for r in all_results if r.d_hole_center is not None]
+    if hole_results:
+        print("\n  Central holes:")
+        for r in hole_results:
+            if r.d_hole_center == float("inf"):
+                print(f"    {r.path.name}  NOT FOUND")
+            else:
+                print(f"    {r.path.name}  hole Δcenter={r.d_hole_center:.1f}px"
+                      f"  Δr={r.d_hole_radius:+.1f}px")
+
     # All FAIL images
     fail_results = [r for ds in all_stats for r in ds.results if r.status == "FAIL"]
     if fail_results:
@@ -457,6 +492,14 @@ def main() -> None:
         action="store_true",
         help="Skip per-directory listing; print only the summary table",
     )
+    parser.add_argument(
+        "--no-chain",
+        action="store_true",
+        help=(
+            "Detect each image independently instead of seeding from the "
+            "previous image (for directories of unrelated mirrors)"
+        ),
+    )
     args = parser.parse_args()
 
     root = Path(args.root)
@@ -471,6 +514,7 @@ def main() -> None:
         overexp_thresh=args.overexp_thresh,
         verbose=args.verbose,
         summary_only=args.summary_only,
+        chain=not args.no_chain,
     )
 
     print_summary(all_stats, root)

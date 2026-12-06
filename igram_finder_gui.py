@@ -32,9 +32,11 @@ from igram_finder import (
     SPOT_THRESHOLD,
     _second_pass,
     detect_mirror,
+    format_detection,
     load_oln_circle,
+    load_oln_hole,
     load_oln_regions,
-    write_oln,
+    write_detection,
 )
 
 # ── status symbols shown in the image list ────────────────────────────────────
@@ -282,6 +284,8 @@ class IgramFinderGUI:
         self._compare_var = tk.BooleanVar()
         self._relook_var  = tk.BooleanVar()
         self._nospots_var = tk.BooleanVar()
+        self._hole_var    = tk.BooleanVar()
+        self._ellipse_var = tk.BooleanVar()
 
         for text, var in [
             ("--force  (overwrite existing .oln)", self._force_var),
@@ -289,6 +293,8 @@ class IgramFinderGUI:
             ("--compare  (test vs existing .oln)", self._compare_var),
             ("--re-look  (second-pass consensus)", self._relook_var),
             ("--no-spots  (disable reflection detection)", self._nospots_var),
+            ("--center-hole  (mirror has a central hole)", self._hole_var),
+            ("--ellipse  (fit ellipse, not circle)", self._ellipse_var),
         ]:
             ttk.Checkbutton(parent, text=text, variable=var).grid(
                 row=row, column=0, sticky="w"); row += 1
@@ -474,8 +480,8 @@ class IgramFinderGUI:
                     "status": "pending",
                     "included": True,
                     "cx": None, "cy": None,
-                    "radius": None, "fringe_score": None,
-                    "regions": None,
+                    "radius": None, "radius_y": None, "hole": None,
+                    "fringe_score": None, "regions": None,
                 })
         self._log(f"Added {len(images)} image(s) from {d.name}")
         self._rebuild_img_listbox()
@@ -584,6 +590,8 @@ class IgramFinderGUI:
         threshold  = self._threshold_var.get()
         jump_warn  = self._jumpwarn_var.get()
         spot_thresh = self._spotthresh_var.get()
+        center_hole = self._hole_var.get()
+        ellipse     = self._ellipse_var.get()
 
         q_stream  = _QueueStream(self._work_queue)
         old_stdout = sys.stdout
@@ -620,8 +628,11 @@ class IgramFinderGUI:
                         if existing:
                             cx, cy, r = existing
                             prev_circle = existing
-                            self._work_queue.put(
-                                ("result", (img_path, cx, cy, r, None, prev_spots, "skipped")))
+                            self._work_queue.put(("result", (img_path, {
+                                "cx": cx, "cy": cy, "radius": r, "radius_y": r,
+                                "hole": load_oln_hole(oln_path),
+                                "fringe_score": None, "regions": prev_spots,
+                            }, "skipped")))
                         else:
                             self._work_queue.put(("status", (img_path, "skipped")))
                         print(f"  {img_path.name}: skipped (already has .oln)")
@@ -637,6 +648,8 @@ class IgramFinderGUI:
                         find_spots=find_spots,
                         spot_threshold=spot_thresh,
                         prev_spots=prev_spots,
+                        center_hole=center_hole,
+                        ellipse=ellipse,
                     )
 
                     if result is None:
@@ -644,33 +657,28 @@ class IgramFinderGUI:
                         self._work_queue.put(("status", (img_path, "failed")))
                         continue
 
-                    cx, cy, radius, fringe_score, regions = result
-                    status = "low-fringe" if fringe_score < LOW_FRINGE_SCORE else "ok"
-                    fringe_tag = " [low-fringe]" if status == "low-fringe" else ""
-                    spot_tag = f" [{len(regions)} spot(s)]" if regions else ""
+                    det = result
+                    status = "low-fringe" if det.fringe_score < LOW_FRINGE_SCORE else "ok"
                     tag = " [dry-run]" if dry_run else ""
-                    print(
-                        f" cx={cx:.1f} cy={cy:.1f} r={radius:.1f}"
-                        f"  fringe={fringe_score:.2f}{fringe_tag}{spot_tag}{tag}"
-                    )
+                    print(f"{format_detection(det)}{tag}")
 
                     if not dry_run and not compare:
-                        write_oln(oln_path, cx, cy, radius, regions)
+                        write_detection(oln_path, det)
 
-                    prev_circle = (cx, cy, radius)
-                    prev_spots = regions
-                    all_results.append(
-                        (img_path, cx, cy, radius, fringe_score, regions))
+                    prev_circle = (det.cx, det.cy, det.radius)
+                    prev_spots = det.regions
+                    all_results.append((img_path, det))
                     self._work_queue.put(
-                        ("result", (img_path, cx, cy, radius, fringe_score, regions, status)))
+                        ("result", (img_path, det._asdict(), status)))
 
                 if re_look and all_results and not self._cancel_flag.is_set():
                     print("\n─── Re-look (second pass) ───")
-                    updated = _second_pass(all_results, scale=scale, dry_run=dry_run)
-                    for img_path, cx, cy, r, fs, regions in updated:
-                        st = "low-fringe" if fs < LOW_FRINGE_SCORE else "ok"
+                    updated = _second_pass(all_results, scale=scale,
+                                           dry_run=dry_run, ellipse=ellipse)
+                    for img_path, det in updated:
+                        st = "low-fringe" if det.fringe_score < LOW_FRINGE_SCORE else "ok"
                         self._work_queue.put(
-                            ("result", (img_path, cx, cy, r, fs, regions, st)))
+                            ("result", (img_path, det._asdict(), st)))
 
         finally:
             sys.stdout = old_stdout
@@ -688,14 +696,9 @@ class IgramFinderGUI:
                     self._results[str(img_path)]["status"] = status
                     self._update_img_entry(img_path)
                 elif kind == "result":
-                    img_path, cx, cy, radius, fringe_score, regions, status = data
-                    self._results[str(img_path)].update({
-                        "status": status,
-                        "cx": cx, "cy": cy,
-                        "radius": radius,
-                        "fringe_score": fringe_score,
-                        "regions": regions,
-                    })
+                    img_path, fields, status = data
+                    self._results[str(img_path)].update(fields)
+                    self._results[str(img_path)]["status"] = status
                     self._update_img_entry(img_path)
                     # refresh preview if this is the currently displayed image
                     if img_path == self._current_img_path:
@@ -727,13 +730,18 @@ class IgramFinderGUI:
         # update status label
         info = self._results.get(str(img_path), {})
         cx, cy, r = info.get("cx"), info.get("cy"), info.get("radius")
+        ry = info.get("radius_y")
+        hole = info.get("hole")
         fs = info.get("fringe_score")
         regions = info.get("regions")
         if cx is not None:
+            r_str = (f"rx={r:.1f}  ry={ry:.1f}"
+                     if ry is not None and abs(ry - r) >= 0.05 else f"r={r:.1f}")
             fs_str = f"  fringe={fs:.3f}" if fs is not None else ""
+            hole_str = f"  hole r={hole[2]:.1f}" if hole else ""
             spot_str = f"  spots={len(regions)}" if regions else ""
             self._img_status_var.set(
-                f"cx={cx:.1f}  cy={cy:.1f}  r={r:.1f}{fs_str}{spot_str}")
+                f"cx={cx:.1f}  cy={cy:.1f}  {r_str}{fs_str}{hole_str}{spot_str}")
         else:
             self._img_status_var.set(info.get("status", "pending"))
 
@@ -751,9 +759,12 @@ class IgramFinderGUI:
         cy     = info.get("cy")
         radius = info.get("radius")
         regions = info.get("regions")
+        radius_y = info.get("radius_y")
+        hole = info.get("hole")
 
         if cx is not None and cy is not None and radius is not None:
-            self._crop_bgr = self._make_crop(img_bgr, cx, cy, radius, regions)
+            self._crop_bgr = self._make_crop(
+                img_bgr, cx, cy, radius, regions, radius_y, hole)
         else:
             # No detection yet — show the full image thumbnail
             h, w = img_bgr.shape[:2]
@@ -767,11 +778,19 @@ class IgramFinderGUI:
     @staticmethod
     def _make_crop(img_bgr: np.ndarray,
                    cx: float, cy: float, radius: float,
-                   regions: Optional[list] = None) -> np.ndarray:
-        """Draw circle (and any spot regions) on a copy and crop to circle
-        region + 10 % margin."""
+                   regions: Optional[list] = None,
+                   radius_y: Optional[float] = None,
+                   hole: Optional[tuple] = None) -> np.ndarray:
+        """Draw the outline (circle or ellipse), any central hole and spot
+        regions on a copy and crop to the outline region + 10 % margin."""
         out = img_bgr.copy()
-        cv2.circle(out, (int(cx), int(cy)), int(radius), (0, 220, 0), 3)
+        ry = radius if radius_y is None else radius_y
+        cv2.ellipse(out, (int(round(cx)), int(round(cy))),
+                    (int(round(radius)), int(round(ry))), 0, 0, 360, (0, 220, 0), 3)
+        if hole:
+            hx, hy, hr = hole
+            cv2.circle(out, (int(round(hx)), int(round(hy))), int(round(hr)),
+                       (0, 220, 220), 3)
         # small crosshair at centre
         arm = max(10, int(radius * 0.03))
         cv2.line(out, (int(cx) - arm, int(cy)), (int(cx) + arm, int(cy)),
@@ -789,9 +808,9 @@ class IgramFinderGUI:
         margin = radius * 0.10
         h, w = out.shape[:2]
         x1 = max(0, int(cx - radius - margin))
-        y1 = max(0, int(cy - radius - margin))
+        y1 = max(0, int(cy - ry - margin))
         x2 = min(w, int(cx + radius + margin + 1))
-        y2 = min(h, int(cy + radius + margin + 1))
+        y2 = min(h, int(cy + ry + margin + 1))
         return out[y1:y2, x1:x2]
 
     def _render_crop(self) -> None:

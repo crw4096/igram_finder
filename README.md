@@ -27,8 +27,10 @@ Interferometer](https://www.youtube.com/watch?v=-C6UvLoBQEs)
 `igram_finder` automatically locates the circular mirror aperture in Bath interferogram JPEG images
 and writes the result as a DFTFringe `.oln` outline file.
 
-Typical accuracy on Canon DSLR images (6000 × 4000): center error < 5 px, radius error < 5 px,
-processing time ~0.4 s/image.  See `ALGORITHM.md` for a full description of the detection pipeline.
+Typical accuracy on Canon DSLR images (6000 × 4000), measured against hand-placed outlines: mean
+center error ~1.5 px, mean radius error ~1.3 px, and within one session the radius repeats from
+frame to frame to ~0.2 px.  Processing time is ~0.5 s/image.  See `ALGORITHM.md` for a full
+description of the detection pipeline, and `PROJECT_HISTORY.md` for how it was developed.
 
 The script was entirely "vibe-coded" using Claude Code and many instructions by me, Charles Wright.
 
@@ -57,14 +59,15 @@ The script was entirely "vibe-coded" using Claude Code and many instructions by 
 ## Setup: creating a virtual environment
 
 ```bash
-# 1. Create the venv (once) (Note - you can name your venv anything; here it's `.venv`)
-python3 -m venv .venv
+# 1. Create the venv (once).  Name it `venv` if you want to use ./run_gui.sh,
+#    which looks for it there.
+python3 -m venv venv
 
 # 2. Activate it
 #    Linux / macOS:
-source .venv/bin/activate
+source venv/bin/activate
 #    Windows (PowerShell):
-.venv\Scripts\Activate.ps1
+venv\Scripts\Activate.ps1
 
 # 3. Install dependencies
 pip install opencv-python numpy scipy pillow
@@ -95,6 +98,53 @@ dependencies listed above and you should be good.
 
 ---
 
+## Building a stand-alone Windows executable
+
+The GUI can be packaged as a single `igram_finder.exe` that runs on a Windows machine
+with no Python installed.  This is done with [PyInstaller](https://pyinstaller.org/),
+**on Windows** — PyInstaller does not cross-compile, so building on Linux gives you a
+Linux binary, not an `.exe`.
+
+```powershell
+# 1. Create and activate a venv with the Python you want to ship
+#    (64-bit CPython 3.13 was used for the last build)
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+
+# 2. Install the runtime dependencies, plus PyInstaller itself
+pip install -r requirements.txt
+pip install pyinstaller
+
+# 3. Build: one file, no console window, named igram_finder.exe
+pyinstaller --onefile --windowed --name igram_finder igram_finder_gui.py
+```
+
+The result is `dist\igram_finder.exe` (~100 MB).  `build\` and the generated
+`igram_finder.spec` are intermediates and can be deleted.
+
+Notes:
+
+- `--windowed` (a.k.a. `--noconsole`) suppresses the console window that would
+  otherwise sit behind the Tkinter GUI.  Leave it off while debugging a build —
+  without a console you lose tracebacks and anything written to stdout.
+- `igram_finder.py` does not need to be named on the command line.  PyInstaller
+  follows the `from igram_finder import ...` in `igram_finder_gui.py` and bundles it
+  automatically, along with tkinter, OpenCV, NumPy, SciPy and Pillow.  No
+  `--hidden-import` or `--add-data` is required.
+- The size comes almost entirely from the dependencies: `cv2.pyd` is ~86 MB, the
+  OpenCV FFmpeg DLL ~31 MB, and OpenBLAS is bundled twice (once for NumPy, once for
+  SciPy) at ~20 MB each.
+- `--onefile` unpacks all of that into a temporary directory on every launch, so the
+  first start takes a few seconds.  Use `--onedir` instead if you would rather ship a
+  zipped folder that starts quickly.
+- Add `--icon myicon.ico` to replace PyInstaller's default icon.
+
+The last release (2026-07-13) was built this way against the pinned versions in
+`requirements.txt`, then distributed as a zip containing `igram_finder.exe`,
+`README.md`, `ALGORITHM.md` and `LICENSE`.
+
+---
+
 ## GUI
 
 `igram_finder_gui.py` provides a point-and-click interface to the detector.
@@ -103,19 +153,21 @@ Launch it with:
 ```bash
 ./run_gui.sh
 ```
-Note: you must be in the directory where the igram finder scripts are.
+`run_gui.sh` expects the virtual environment in `venv/` next to the scripts.
 
 Or manually:
 
 ```bash
-source .venv/bin/activate
+source venv/bin/activate
 python igram_finder_gui.py
 ```
 
-The left panel lets you add/remove directories, set all detection options, and
-start or cancel a run.  The right panel lists every image with a status symbol
-(`[✓]` ok, `[~]` low-fringe, `[!]` failed, `[S]` skipped) — click any entry
-to see a cropped preview of the detected circle. Double click to de-select it.
+The left panel lets you add/remove directories, set all detection options
+(including `--center-hole` and `--ellipse`), and start or cancel a run.  The
+right panel lists every image with a status symbol (`[✓]` ok, `[~]` low-fringe,
+`[!]` failed, `[S]` skipped) — click any entry to see a cropped preview of the
+detected outline (green circle or ellipse), any central hole (yellow) and any
+spot regions (red). Double click to de-select it.
 
 ---
 
@@ -144,6 +196,8 @@ Common options:
 | `--jump-warn N` |   50    | Warn if circle centre moves > N px between frames |
 | `--no-spots`    |   off   | Disable bright internal-reflection spot detection (on by default) |
 | `--spot-threshold F` | 0.35 | Brightness excess over local background to flag a spot (lower = more sensitive) |
+| `--center-hole` |   off   | Mirror has a central hole: detect it and write it as the `.oln` inside outline |
+| `--ellipse`     |   off   | Fit an axis-aligned ellipse instead of a circle (`radius_x` ≠ `radius_y`) |
 
 Example:
 
@@ -180,6 +234,33 @@ optical system, each frame's search is seeded from the previous frame's spots, s
 slightly between frames is still caught. Spot detection is skipped/unreliable on near-zero-tilt
 `[low-fringe]` images, which DFTFringe does not process anyway.
 
+#### Mirrors with a central hole
+
+For a perforated mirror, add `--center-hole` (or tick the box in the GUI).
+The hole is found as the fringe-free disc in the middle of the mirror — it does
+not need to be darker than the mirror — and is written as the `.oln`
+`inside_outline` so DFTFringe excludes it.  If no hole is found, a warning is
+printed and the inside outline is left empty.  The circle is placed on the edge
+of the fringes; if you prefer to mask the first partial fringe as well, enlarge
+it by a few pixels in DFTFringe.
+
+#### Sub-pixel outlines and ellipses
+
+After the quarter-resolution search, the outline is refined at full resolution
+to sub-pixel precision.  The circle is fitted to the average brightness step
+around the edge, with outliers rejected.  `--ellipse` fits an
+axis-aligned ellipse instead, for images where the mirror appears slightly
+elliptical (e.g. camera not square to the mirror).  The `.oln` format has no
+rotation angle, so a tilted ellipse can only be approximated.
+
+#### Images the detector will not handle
+
+The detector assumes the illuminated area around the mirror is dark, or at
+least free of fringes.  It does not handle images where the mirror is a small fringed
+disc inside a much larger lit field full of speckle, flare or diffraction rings
+(see `ALGORITHM.md` → *Known limitations*).  Retake those images with less
+stray light rather than outlining them automatically.
+
 ### Evaluate accuracy across a dataset tree
 
 ```bash
@@ -199,6 +280,10 @@ Common options:
 | `--scale N`          | 4       | Downsample factor |
 | `--threshold N`      | 20      | Brightness threshold |
 | `--overexp-thresh T` | 0.10    | Flag images with ≥ T fraction of saturated pixels |
+| `--no-chain`         | off     | Detect each image independently (for directories of unrelated mirrors) |
+
+When a ground-truth `.oln` has a real central hole, `igram_eval.py` turns on
+hole detection for that image and reports the hole's Δcenter / Δr as well.
 
 ---
 
@@ -238,14 +323,22 @@ See `ALGORITHM.md` for a full explanation.  In brief:
    closing produces a filled mirror-shaped binary mask.
 3. **RANSAC circle fit** — robust to asymmetric fringe coverage.
 4. **Radial gradient refinement** — snaps the circle to the actual mirror edge
-   at sub-pixel accuracy by finding the steepest brightness drop at each of
-   720 radial angles.
-5. **Bright-spot detection** — a fringe-suppressing blur minus a smooth
+   by finding the steepest brightness drop at each of 720 radial angles
+   (at quarter resolution, so to within a few pixels).
+5. **Sub-pixel refinement** — at full resolution, rays across the edge are
+   averaged over short arcs to cancel the fringes, and a box-step detector
+   places the edge to sub-pixel precision; a robust circle (or, with
+   `--ellipse`, ellipse) fit gives the outline.  Within a session the radius
+   now repeats to ~0.2 px.
+6. **Central hole** (`--center-hole`) — the fringe-free disc of a perforated
+   mirror, found from the drop in fringe modulation.
+7. **Bright-spot detection** — a fringe-suppressing blur minus a smooth
    background (large morphological opening) isolates compact bright
    internal-reflection glows; blobs whose excess exceeds `--spot-threshold` of
    the local background, after area and count sanity filters, become `regions`.
 
 Optional fallbacks handle edge cases: outer-ring latch (Stage 3 grabs the
-illumination envelope), prev-circle mismatch (Stage 4 jumps > 10 % between
+illumination envelope, arbitrated against the first pass when the mirror fills
+the envelope), prev-circle mismatch (Stage 4 jumps > 10 % between
 frames), and the `--re-look` second pass (session consensus re-anchors
 outliers within a 20–80 px window).
